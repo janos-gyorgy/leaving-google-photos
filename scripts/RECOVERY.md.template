@@ -1,0 +1,209 @@
+<!-- TEMPLATE: replace every <PLACEHOLDER>. Keep a copy OFF this machine. -->
+
+# RECOVERY — family photos and video
+
+**Written 2026-08-19. Every command here has actually been run.**
+
+You are reading this because something broke. Work top to bottom.
+
+---
+
+## 0. What you need before you can do anything
+
+| | |
+|---|---|
+| **restic repo password** | NOT stored on the server. Phone password manager / paper. **Without it every backup is unreadable noise.** |
+| **B2 account login** | backblaze.com — to read the key, or make a new one |
+| **B2 bucket** | `<BUCKET>`, endpoint `<S3-ENDPOINT>` |
+
+The server's copy of the credentials lives at `~/.config/restic/b2.env` (mode
+600, user `<USER>`). **If the server is dead, that file is gone too** — this
+is why the password must exist somewhere else. Make a new B2 application key
+from the web UI; the repo password can never be regenerated.
+
+---
+
+## 1. Is the data still there?
+
+```bash
+export AWS_ACCESS_KEY_ID=<b2 keyID>
+export AWS_SECRET_ACCESS_KEY=<b2 applicationKey>
+export RESTIC_REPOSITORY='s3:https://<S3-ENDPOINT>/<BUCKET>'
+export RESTIC_PASSWORD='<the password>'
+
+restic snapshots
+```
+
+Expect at least snapshot `<SNAPSHOT-ID>` (2026-08-18, 200.159 GiB, tags
+`immich,archive,initial`, paths `/data/archive` + `/data/immich`).
+
+If this lists snapshots, **your photos are safe** — everything below is
+mechanics.
+
+restic is a single static binary, no install needed:
+```bash
+curl -sSL -o restic.bz2 https://github.com/restic/restic/releases/download/v0.19.1/restic_0.19.1_linux_amd64.bz2
+bunzip2 restic.bz2 && chmod +x restic && ./restic version
+```
+
+---
+
+## 2. "repository is already locked"
+
+Common and almost always harmless — a previous run was killed mid-operation.
+
+```bash
+restic list locks          # see them
+ps -p <PID from message>   # is that process actually alive?
+restic unlock              # if dead, remove
+```
+
+**A stale lock silently stops all future backups.** If backups "mysteriously
+stopped", check this first. (Hit for real on 2026-08-19 after a timed-out
+`check`.)
+
+---
+
+## 3. Restore everything
+
+```bash
+mkdir -p /recovery
+restic restore <SNAPSHOT-ID> --target /recovery      # or 'latest'
+```
+
+Restores to `/recovery/data/archive` and `/recovery/data/immich`.
+
+**Measured speed: ~10 MB/s, limited by the home downlink, not B2.**
+- 14.9 GB single file = 24 minutes (measured)
+- Full 200 GB = **5-6 hours**. Start it before bed, not before dinner.
+
+Egress is free up to 3x stored data, so a full restore costs nothing.
+
+Restore just one thing:
+```bash
+restic restore latest --target /recovery --include '/data/archive/wd1/erdely film'
+restic find '*.NEF' --show-snapshot
+restic ls latest | grep -i 'wedding'
+```
+
+---
+
+## 4. Restore from the USB disk instead (faster, works offline)
+
+If the local restic repo on the WD Passport is intact, prefer it — no download.
+
+```bash
+lsblk                                   # find the disk; it re-enumerates (sda/sdb)
+sudo mount /dev/sdX1 /mnt/backup
+export RESTIC_REPOSITORY=/mnt/backup/restic
+export RESTIC_PASSWORD='<same password>'
+restic snapshots
+restic restore latest --target /recovery
+```
+
+Same password, different repository. The two repos are **independent** — that
+is deliberate, so a corrupt repo cannot propagate from one to the other.
+
+---
+
+## 5. Bring Immich back
+
+Photos alone are not enough — **the Postgres dump is what holds albums, dates,
+faces and people.** It is inside the snapshot at
+`/data/immich/backups/immich-db-backup-*.sql.gz` (Immich writes it nightly at
+02:00, 8 days retained).
+
+1. **Restore the files**, put them back at `/data/immich`:
+   ```bash
+   sudo mkdir -p /data/immich
+   sudo rsync -aHAX /recovery/data/immich/ /data/immich/
+   sudo chown -R <USER>:<USER> /data/immich
+   ```
+
+2. **Bring up the cluster** — see `~/git/<HOSTNAME>`, `scripts/bootstrap.sh`.
+   Argo CD reconciles `web-immich` from git. Versions as of 2026-08-19:
+   - `ghcr.io/immich-app/immich-server:v2.7.4`
+   - `ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0`
+   - `redis:7.4.2-alpine`
+
+3. **The DB password** lives in Vault at `secret/<APP>`, synced by
+   External Secrets. On a fresh cluster, recreate it *before* the pods start:
+   ```bash
+   vault kv put secret/<APP> db-password=<the value>
+   ```
+
+4. **Restore the database** into the running postgres pod:
+   ```bash
+   PG=$(kubectl get pod -n web-immich -l app.kubernetes.io/name=immich-postgres -o name | head -1)
+   gunzip -c immich-db-backup-*.sql.gz | kubectl exec -i -n web-immich $PG -- psql -U immich -d immich
+   kubectl rollout restart deploy/immich-server -n web-immich
+   ```
+
+5. Verify: `kubectl exec -n web-immich $PG -- psql -U immich -d immich -t -c 'select count(*) from asset;'`
+   (was **<N>** on 2026-08-19, before the Google Takeout import)
+
+**Restoring the files without the database** gives you a working Immich with an
+empty timeline and photos on disk it does not know about. Not a disaster —
+Immich can re-scan — but albums, faces and edits are lost. Restore the DB.
+
+---
+
+## 6. The disk layout
+
+```
+/dev/<PRIMARY>   <PRIMARY-DISK>   root LV (OS, k3s, all PVCs, /srv/media)
+/dev/<SECONDARY>   <SECONDARY-DISK>  -> /data   (ext4, label 'data')
+               UUID=<OLD-UUID>
+```
+
+fstab: `UUID=<DATA-UUID> /data ext4 defaults,noatime 0 2`
+
+**Deliberately no `nofail` on `/data`.** A missing photo disk must stop the boot
+loudly rather than let Immich start against an empty directory and conclude the
+whole library vanished. The USB backup disk gets the opposite treatment —
+`nofail` — because a missing backup disk should never block a boot.
+
+The two NVMes are **separate mounts, not one LVM span**. That is deliberate:
+a linear LVM across both would make either drive's failure take out the entire
+root filesystem.
+
+---
+
+## 7. If the repository itself is damaged
+
+```bash
+restic check                      # structure only, fast
+restic check --read-data-subset=5%   # also verifies actual pack data
+restic repair index               # rebuild a broken index
+restic repair snapshots --forget  # drop snapshots referencing lost data
+```
+
+`--read-data-subset` downloads that fraction, so 5% of 177 GiB is ~9 GB and
+takes over 10 minutes. Run it in the background.
+
+---
+
+## 8. What this does NOT cover
+
+- **`/srv/media`** (Jellyfin, ~145 G of downloads) is **not backed up**. It is
+  re-acquirable; that was a deliberate choice, not an oversight.
+- **Other PVCs** (Home Assistant, Vaultwarden, n8n, Supabase...) are not in
+  this repo. Vaultwarden in particular holds passwords and has its own export.
+- **Google Photos** is a third copy for material that was uploaded there, but
+  the Google One plan is 100 GB and this archive is larger — most of the family
+  video is NOT in Google.
+
+---
+
+## 9. Routine verification — do this occasionally
+
+```bash
+restic check                                    # cheap, monthly
+restic restore latest --target /tmp/verify --include '<some file>'
+sha256sum /tmp/verify/<path> /<original path>   # must match
+```
+
+Restores are free (3x egress allowance). **A backup you have never restored is
+not a backup.** Verified working on 2026-08-19: a 14.9 GB file came back from
+B2 byte-identical, SHA-256
+`<SHA256>`.
